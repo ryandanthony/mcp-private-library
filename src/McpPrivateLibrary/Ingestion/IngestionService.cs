@@ -6,8 +6,12 @@ using Microsoft.Extensions.Options;
 
 namespace McpPrivateLibrary.Ingestion;
 
-/// <summary>One item to chunk/embed/persist, regardless of where its Markdown came from.</summary>
-internal sealed record SourceDocument(string Path, string? Title, string Content);
+/// <summary>
+/// One item to chunk/embed/persist, regardless of where its Markdown came from. Git files carry
+/// only <paramref name="FilePath"/> and are read when their turn comes: holding a large docs repo
+/// in memory as strings costs over a gigabyte.
+/// </summary>
+internal sealed record SourceDocument(string Path, string? Title, string? Content, string? FilePath = null);
 
 /// <summary>
 /// Runs the full ingestion pipeline for a single job. The fetch step branches on the
@@ -18,6 +22,9 @@ internal sealed record SourceDocument(string Path, string? Title, string Content
 /// </summary>
 public sealed class IngestionService
 {
+    /// <summary>Documents written per transaction while chunking.</summary>
+    private const int DocumentWriteBatch = 100;
+
     private readonly LibraryStore _store;
     private readonly GitCloneService _git;
     private readonly WebScraperService _webScraper;
@@ -58,15 +65,22 @@ public sealed class IngestionService
         var generation = job.Id;
         var swapped = false;
         string? cloneDir = null;
+        var progress = new JobProgressTracker(job, _store, _logger);
+        // A re-queued job still carries the counts from the run that was interrupted.
+        job.FilesTotal = job.FilesProcessed = job.ChunksTotal = job.ChunksEmbedded = 0;
+        job.FilesPerSecond = null;
+        job.ChunksPerSecond = null;
 
         try
         {
+            await _store.PurgeInactiveGenerationsAsync(job.RepositoryId, ct);
+
             IReadOnlyList<SourceDocument> docs;
             string summarySource;
 
             if (repo.SourceType == RepositorySourceType.Web)
             {
-                (docs, summarySource) = await FetchWebAsync(job, repo, ct);
+                (docs, summarySource) = await FetchWebAsync(job, repo, progress, ct);
             }
             else
             {
@@ -75,12 +89,8 @@ public sealed class IngestionService
                     : _options.WorkDirectory;
                 cloneDir = Path.Combine(workRoot, job.RepositoryId.ToString(), "repo");
 
-                (docs, summarySource) = await FetchGitAsync(job, cloneDir, ct);
+                (docs, summarySource) = await FetchGitAsync(job, cloneDir, progress, ct);
             }
-
-            job.ChunksTotal = 0;
-            job.ChunksEmbedded = 0;
-            await _store.UpdateJobProgressAsync(job, ct);
 
             if (docs.Count == 0)
             {
@@ -94,23 +104,12 @@ public sealed class IngestionService
             }
 
             // Chunk + persist documents/chunks (into the new generation).
-            job.Status = JobStatus.Chunking;
-            await _store.UpdateJobProgressAsync(job, ct);
+            await progress.RunPhaseAsync(JobStatus.Chunking,
+                () => ChunkAndPersistAsync(job, generation, docs, progress, ct), ct);
 
-            foreach (var doc in docs)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                var chunkCount = await ChunkAndPersistAsync(job.RepositoryId, generation, doc, ct);
-                job.FilesProcessed++;
-                job.ChunksTotal += chunkCount;
-                await _store.UpdateJobProgressAsync(job, ct);
-            }
-
-            // Embed all chunks in the new generation, in batches.
-            job.Status = JobStatus.Embedding;
-            await _store.UpdateJobProgressAsync(job, ct);
-            await EmbedPendingAsync(job, generation, ct);
+            // Embed all chunks in the new generation, several batches at a time.
+            await progress.RunPhaseAsync(JobStatus.Embedding,
+                () => EmbedPendingAsync(job, generation, progress, ct), ct);
 
             // Embed a repo-level summary vector so the repo itself is searchable.
             await EmbedRepositorySummaryAsync(job, summarySource, ct);
@@ -122,9 +121,10 @@ public sealed class IngestionService
 
             job.Status = JobStatus.Completed;
             await _store.UpdateJobProgressAsync(job, ct);
-            _logger.LogInformation("Job {JobId}: completed ({Chunks} chunks).", job.Id, job.ChunksEmbedded);
+            _logger.LogInformation("Job {JobId}: completed ({Chunks} chunks, {Rate:F1} chunks/sec).",
+                job.Id, job.ChunksEmbedded, job.ChunksPerSecond ?? 0);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             _logger.LogWarning("Job {JobId}: cancelled.", job.Id);
             throw;
@@ -155,10 +155,9 @@ public sealed class IngestionService
         }
     }
 
-    /// <summary>Clones the repo and reads its Markdown files. Unreadable files are skipped (logged,
-    /// still counted as processed) rather than failing the whole job.</summary>
+    /// <summary>Clones the repo and lists its Markdown files (read later, while chunking).</summary>
     private async Task<(IReadOnlyList<SourceDocument> Docs, string SummarySource)> FetchGitAsync(
-        Job job, string cloneDir, CancellationToken ct)
+        Job job, string cloneDir, JobProgressTracker progress, CancellationToken ct)
     {
         if (!GitHubUrlParser.TryParse(job.Url, out var repoRef, out var parseError))
             throw new InvalidOperationException(parseError ?? "Invalid URL.");
@@ -171,9 +170,7 @@ public sealed class IngestionService
         job.Status = JobStatus.Discovering;
         await _store.UpdateJobProgressAsync(job, ct);
         var files = _markdown.Discover(clone.LocalPath);
-        job.FilesTotal = files.Count;
-        job.FilesProcessed = 0;
-        await _store.UpdateJobProgressAsync(job, ct);
+        progress.SetFiles(processed: 0, total: files.Count);
         _logger.LogInformation("Job {JobId}: found {Count} markdown files.", job.Id, files.Count);
 
         MarkdownFile? readme = files
@@ -181,29 +178,16 @@ public sealed class IngestionService
             .FirstOrDefault(f => Path.GetFileNameWithoutExtension(f.RelativePath)
                 .Equals("README", StringComparison.OrdinalIgnoreCase));
         string? readmeContent = null;
-
-        var docs = new List<SourceDocument>();
-        foreach (var file in files)
+        if (readme is not null)
         {
-            ct.ThrowIfCancellationRequested();
-            string content;
-            try
+            try { readmeContent = await File.ReadAllTextAsync(readme.AbsolutePath, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                content = await File.ReadAllTextAsync(file.AbsolutePath, ct);
+                _logger.LogWarning(ex, "Job {JobId}: unreadable root README.", job.Id);
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Job {JobId}: skipping unreadable file {Path}", job.Id, file.RelativePath);
-                job.FilesProcessed++;
-                await _store.UpdateJobProgressAsync(job, ct);
-                continue;
-            }
-
-            if (readme is not null && file.RelativePath == readme.RelativePath)
-                readmeContent = content;
-
-            docs.Add(new SourceDocument(file.RelativePath, MarkdownProcessor.ExtractTitle(content), content));
         }
+
+        var docs = files.Select(f => new SourceDocument(f.RelativePath, null, null, f.AbsolutePath)).ToList();
 
         // No README: synthesize a description from the URL so the repo is still searchable.
         if (readmeContent is null)
@@ -214,23 +198,20 @@ public sealed class IngestionService
 
     /// <summary>Scrapes a single page or a same-host crawl and converts each page to a document.</summary>
     private async Task<(IReadOnlyList<SourceDocument> Docs, string SummarySource)> FetchWebAsync(
-        Job job, Repository repo, CancellationToken ct)
+        Job job, Repository repo, JobProgressTracker progress, CancellationToken ct)
     {
         if (!WebUrlParser.TryParse(job.Url, repo.CrawlSameDomain, out var webRef, out var parseError, repo.MaxPages))
             throw new InvalidOperationException(parseError ?? "Invalid URL.");
 
-        job.Status = JobStatus.Scraping;
-        await _store.UpdateJobProgressAsync(job, ct);
-        var pages = await _webScraper.ScrapeAsync(webRef, ct, async (processed, known, token) =>
-        {
-            job.FilesProcessed = processed;
-            job.FilesTotal = known;
-            await _store.UpdateJobProgressAsync(job, token);
-        });
+        IReadOnlyList<ScrapedPage> pages = [];
+        await progress.RunPhaseAsync(JobStatus.Scraping, async () =>
+            pages = await _webScraper.ScrapeAsync(webRef, ct, (processed, known, _) =>
+            {
+                progress.SetFiles(processed, known);
+                return Task.CompletedTask;
+            }), ct);
 
-        job.FilesTotal = pages.Count;
-        job.FilesProcessed = 0;
-        await _store.UpdateJobProgressAsync(job, ct);
+        progress.SetFiles(processed: 0, total: pages.Count);
         _logger.LogInformation("Job {JobId}: scraped {Count} page(s) from {Host}.", job.Id, pages.Count, webRef.Host);
 
         var docs = pages.Select(p => new SourceDocument(p.Path, p.Title, p.Markdown)).ToList();
@@ -243,53 +224,94 @@ public sealed class IngestionService
         return (docs, startPage.Markdown);
     }
 
-    private async Task<int> ChunkAndPersistAsync(string repositoryId, long generation, SourceDocument doc, CancellationToken ct)
+    /// <summary>
+    /// Chunks every document and writes it to the new generation. A chunk whose text (heading
+    /// breadcrumb included) already appeared earlier in the same source is dropped: versioned doc
+    /// sites repeat most pages verbatim per release, and the copies would only cost embedding time
+    /// and crowd distinct hits out of search results. The first document in path order keeps it.
+    /// Unreadable files are skipped (logged, still counted) rather than failing the whole job.
+    /// </summary>
+    private async Task ChunkAndPersistAsync(
+        Job job, long generation, IReadOnlyList<SourceDocument> docs, JobProgressTracker progress, CancellationToken ct)
     {
-        var docRow = new Document
-        {
-            RepositoryId = repositoryId,
-            Path = doc.Path,
-            Title = doc.Title,
-            ContentHash = MarkdownProcessor.ComputeHash(doc.Content),
-            Generation = generation
-        };
-        var docId = await _store.InsertDocumentAsync(docRow, ct);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var duplicates = 0;
 
-        var chunks = _markdown.Chunk(doc.Content);
-        foreach (var chunk in chunks)
+        foreach (var group in docs.Chunk(DocumentWriteBatch))
         {
-            await _store.InsertChunkAsync(new Chunk
+            var rows = new List<(Document, IReadOnlyList<Chunk>)>(group.Length);
+            foreach (var doc in group)
             {
-                DocumentId = docId,
-                RepositoryId = repositoryId,
-                Generation = generation,
-                Ordinal = chunk.Ordinal,
-                HeadingPath = chunk.HeadingPath,
-                Content = chunk.Content,
-                TokenEstimate = chunk.TokenEstimate
-            }, ct);
+                ct.ThrowIfCancellationRequested();
+
+                string content;
+                try
+                {
+                    content = doc.Content ?? await File.ReadAllTextAsync(doc.FilePath!, ct);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "Job {JobId}: skipping unreadable file {Path}", job.Id, doc.Path);
+                    continue;
+                }
+
+                var chunks = new List<Chunk>();
+                foreach (var chunk in _markdown.Chunk(content))
+                {
+                    if (!seen.Add(MarkdownProcessor.ComputeHash(chunk.Content)))
+                    {
+                        duplicates++;
+                        continue;
+                    }
+                    chunks.Add(new Chunk
+                    {
+                        RepositoryId = job.RepositoryId,
+                        Generation = generation,
+                        Ordinal = chunk.Ordinal,
+                        HeadingPath = chunk.HeadingPath,
+                        Content = chunk.Content,
+                        TokenEstimate = chunk.TokenEstimate
+                    });
+                }
+
+                rows.Add((new Document
+                {
+                    RepositoryId = job.RepositoryId,
+                    Path = doc.Path,
+                    Title = doc.Title ?? MarkdownProcessor.ExtractTitle(content),
+                    ContentHash = MarkdownProcessor.ComputeHash(content),
+                    Generation = generation
+                }, chunks));
+            }
+
+            await _store.InsertDocumentsAsync(rows, ct);
+            progress.AddFilesProcessed(group.Length);
+            progress.AddChunksTotal(rows.Sum(r => r.Item2.Count));
         }
 
-        return chunks.Count;
+        _logger.LogInformation("Job {JobId}: {Unique} unique chunks, {Duplicates} duplicates skipped.",
+            job.Id, seen.Count, duplicates);
     }
 
-    private async Task EmbedPendingAsync(Job job, long generation, CancellationToken ct)
+    /// <summary>
+    /// Embeds every pending chunk with <see cref="EmbeddingOptions.Concurrency"/> workers. Each
+    /// worker owns a disjoint batch from read to write, so they never contend for the same rows.
+    /// The first failure stops the others and fails the job.
+    /// </summary>
+    private async Task EmbedPendingAsync(Job job, long generation, JobProgressTracker progress, CancellationToken ct)
     {
-        var batchSize = _options.Embedding.BatchSize;
-        while (true)
-        {
-            ct.ThrowIfCancellationRequested();
-            var batch = await _store.GetChunksMissingEmbeddingsAsync(job.RepositoryId, generation, batchSize, ct);
-            if (batch.Count == 0) break;
+        var pending = await _store.GetChunkIdsMissingEmbeddingsAsync(job.RepositoryId, generation, ct);
 
-            var vectors = await _embeddings.EmbedAsync(batch.Select(c => c.Content).ToList(), ct);
-            for (var i = 0; i < batch.Count; i++)
+        await Parallel.ForEachAsync(
+            pending.Chunk(_options.Embedding.BatchSize),
+            new ParallelOptions { MaxDegreeOfParallelism = _options.Embedding.Concurrency, CancellationToken = ct },
+            async (ids, token) =>
             {
-                await _store.SetChunkEmbeddingAsync(batch[i].Id, vectors[i], ct);
-            }
-            job.ChunksEmbedded += batch.Count;
-            await _store.UpdateJobProgressAsync(job, ct);
-        }
+                var batch = await _store.GetChunkContentsAsync(ids, token);
+                var vectors = await _embeddings.EmbedAsync(batch.Select(c => c.Content).ToList(), token);
+                await _store.SetChunkEmbeddingsAsync(batch.Select(c => c.Id).ToArray(), vectors.ToArray(), token);
+                progress.AddChunksEmbedded(batch.Count);
+            });
     }
 
     /// <summary>

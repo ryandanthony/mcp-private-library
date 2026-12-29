@@ -247,7 +247,7 @@ public sealed class LibraryTools
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A formatted status summary, or a not-found notice.</returns>
     [McpServerTool]
-    [Description("Get the status and progress of a documentation ingestion job by its numeric id, including current stage, files processed vs. total, chunks embedded vs. total, and any error message.")]
+    [Description("Get the status and progress of a documentation ingestion job by its numeric id, including current stage, files processed vs. total, chunks embedded vs. total, throughput per second, and any error message.")]
     public async Task<string> job_status(
         [Description("The numeric id of the ingestion job to inspect.")] long jobId,
         CancellationToken cancellationToken = default)
@@ -261,15 +261,17 @@ public sealed class LibraryTools
         sb.Append("Job #").Append(job.Id).Append(" — ").Append(job.Url).AppendLine();
         sb.Append("Status: ").Append(job.Status).AppendLine();
         sb.Append("Files: ").Append(job.FilesProcessed).Append(" / ").Append(job.FilesTotal)
-          .Append(" processed").AppendLine();
+          .Append(" processed").Append(Rate(job.FilesPerSecond)).AppendLine();
         sb.Append("Chunks: ").Append(job.ChunksEmbedded).Append(" / ").Append(job.ChunksTotal)
-          .Append(" embedded").AppendLine();
+          .Append(" embedded").Append(Rate(job.ChunksPerSecond)).AppendLine();
 
         if (!string.IsNullOrWhiteSpace(job.Error))
             sb.Append("Error: ").Append(job.Error).AppendLine();
 
         return sb.ToString().TrimEnd();
     }
+
+    private static string Rate(double? perSecond) => perSecond is { } r ? $" ({r:F1}/sec)" : "";
 
     /// <summary>
     /// Produces a single-line, whitespace-collapsed snippet of chunk content,

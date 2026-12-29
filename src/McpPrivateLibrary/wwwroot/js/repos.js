@@ -55,6 +55,24 @@
     return s.slice(0, max - 1).replace(/\s+\S*$/, "") + "\u2026";
   }
 
+  /** " (12.3/s)" for a known rate, "" otherwise. `avg` marks a finished phase's average. */
+  function rateText(perSecond, avg) {
+    if (perSecond == null) return "";
+    var r = num(perSecond);
+    var text = r >= 100 ? Math.round(r).toLocaleString() : r.toFixed(1);
+    return " (" + text + "/s" + (avg ? " avg" : "") + ")";
+  }
+
+  /** " \u00b7 ~12m left" from the live embedding rate, "" when it can't be estimated. */
+  function etaText(remaining, perSecond) {
+    var r = num(perSecond);
+    if (remaining <= 0 || r <= 0) return "";
+    var minutes = Math.ceil(remaining / r / 60);
+    var text =
+      minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h " + (minutes % 60) + "m";
+    return " \u00b7 ~" + text + " left";
+  }
+
   function stopPolling() {
     if (pollTimer !== null) {
       clearTimeout(pollTimer);
@@ -297,9 +315,13 @@
         '<div class="repo-progress">' +
         '<span class="repo-counts mono">' +
         docs +
-        " docs \u00b7 " +
+        " docs" +
+        rateText(repo.filesPerSecond, true) +
+        " \u00b7 " +
         chunks +
-        " chunks</span>" +
+        " chunks" +
+        rateText(repo.chunksPerSecond, true) +
+        "</span>" +
         "</div>"
       );
     }
@@ -318,11 +340,12 @@
     }
 
     // Non-terminal: Queued / Cloning / Discovering / Chunking / Embedding.
-    // Drive the bar by embedding progress once chunks are known, else by files.
+    // Drive the bar by embedding progress once embedding starts, else by files.
+    var embedding = status === "Embedding";
     var filesTotal = num(repo.filesTotal);
     var chunksTotal = num(repo.chunksTotal);
     var p =
-      chunksTotal > 0
+      embedding
         ? App.pct(repo.chunksEmbedded, repo.chunksTotal)
         : App.pct(repo.filesProcessed, filesTotal);
 
@@ -333,10 +356,15 @@
       num(repo.filesProcessed) +
       "/" +
       filesTotal +
+      rateText(repo.filesPerSecond, embedding) +
       " \u00b7 chunks " +
       num(repo.chunksEmbedded) +
       "/" +
       chunksTotal +
+      rateText(repo.chunksPerSecond, false) +
+      (embedding
+        ? etaText(chunksTotal - num(repo.chunksEmbedded), repo.chunksPerSecond)
+        : "") +
       "</span>" +
       "</div>"
     );

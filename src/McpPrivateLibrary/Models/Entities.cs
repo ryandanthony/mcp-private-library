@@ -67,6 +67,10 @@ public sealed class Job
     public int FilesProcessed { get; set; }
     public int ChunksTotal { get; set; }
     public int ChunksEmbedded { get; set; }
+    /// <summary>File throughput: live while files are being processed, then that phase's average.</summary>
+    public double? FilesPerSecond { get; set; }
+    /// <summary>Embedding throughput: live while embedding, then that phase's average.</summary>
+    public double? ChunksPerSecond { get; set; }
     public string? Error { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
@@ -211,6 +215,10 @@ public sealed class RepositoryOverview
     public int FilesProcessed { get; set; }
     public int ChunksTotal { get; set; }
     public int ChunksEmbedded { get; set; }
+    /// <summary>File throughput: live while files are being processed, then that phase's average.</summary>
+    public double? FilesPerSecond { get; set; }
+    /// <summary>Embedding throughput: live while embedding, then that phase's average.</summary>
+    public double? ChunksPerSecond { get; set; }
     public string? Error { get; set; }
     public DateTimeOffset? UpdatedAt { get; set; }
     /// <summary>When the currently-live index generation finished successfully (null if never indexed).</summary>

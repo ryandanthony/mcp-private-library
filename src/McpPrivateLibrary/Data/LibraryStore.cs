@@ -1,11 +1,17 @@
 using Dapper;
 using McpPrivateLibrary.Models;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace McpPrivateLibrary.Data;
 
 /// <summary>Data access for repositories, jobs, documents and chunks using Dapper.</summary>
 public sealed class LibraryStore
 {
+    /// <summary>Dropping a large generation cascades to hundreds of thousands of chunks, well past
+    /// the default 30 second command timeout.</summary>
+    private const int BulkDeleteTimeoutSeconds = 1800;
+
     private readonly NpgsqlConnectionFactory _factory;
 
     public LibraryStore(NpgsqlConnectionFactory factory) => _factory = factory;
@@ -78,7 +84,8 @@ WHERE id = @Id;";
         const string sql = @"
 SELECT id, repository_id AS RepositoryId, url, status, files_total AS FilesTotal,
        files_processed AS FilesProcessed, chunks_total AS ChunksTotal,
-       chunks_embedded AS ChunksEmbedded, error, created_at AS CreatedAt, updated_at AS UpdatedAt
+       chunks_embedded AS ChunksEmbedded, files_per_second AS FilesPerSecond,
+       chunks_per_second AS ChunksPerSecond, error, created_at AS CreatedAt, updated_at AS UpdatedAt
 FROM jobs WHERE id = @Id;";
         await using var conn = _factory.Create();
         return await conn.QuerySingleOrDefaultAsync<Job>(new CommandDefinition(sql, new { Id = id }, cancellationToken: ct));
@@ -89,7 +96,8 @@ FROM jobs WHERE id = @Id;";
         const string sql = @"
 SELECT id, repository_id AS RepositoryId, url, status, files_total AS FilesTotal,
        files_processed AS FilesProcessed, chunks_total AS ChunksTotal,
-       chunks_embedded AS ChunksEmbedded, error, created_at AS CreatedAt, updated_at AS UpdatedAt
+       chunks_embedded AS ChunksEmbedded, files_per_second AS FilesPerSecond,
+       chunks_per_second AS ChunksPerSecond, error, created_at AS CreatedAt, updated_at AS UpdatedAt
 FROM jobs WHERE repository_id = @RepoId ORDER BY id DESC LIMIT 1;";
         await using var conn = _factory.Create();
         return await conn.QuerySingleOrDefaultAsync<Job>(new CommandDefinition(sql, new { RepoId = repoId }, cancellationToken: ct));
@@ -136,7 +144,8 @@ FROM jobs WHERE repository_id = @RepoId ORDER BY id DESC LIMIT 1;";
         var existingJob = await conn.QuerySingleOrDefaultAsync<Job>(new CommandDefinition(@"
 SELECT id, repository_id AS RepositoryId, url, status, files_total AS FilesTotal,
        files_processed AS FilesProcessed, chunks_total AS ChunksTotal,
-       chunks_embedded AS ChunksEmbedded, error, created_at AS CreatedAt, updated_at AS UpdatedAt
+       chunks_embedded AS ChunksEmbedded, files_per_second AS FilesPerSecond,
+       chunks_per_second AS ChunksPerSecond, error, created_at AS CreatedAt, updated_at AS UpdatedAt
 FROM jobs WHERE repository_id = @RepoId AND status = ANY(@InFlight) ORDER BY id DESC LIMIT 1;",
             new { RepoId = repoId, InFlight = InFlightStatuses }, transaction: tx, cancellationToken: ct));
 
@@ -157,7 +166,8 @@ INSERT INTO jobs (repository_id, url, status)
 VALUES (@RepoId, @Url, @Status)
 RETURNING id, repository_id AS RepositoryId, url, status, files_total AS FilesTotal,
           files_processed AS FilesProcessed, chunks_total AS ChunksTotal,
-          chunks_embedded AS ChunksEmbedded, error, created_at AS CreatedAt, updated_at AS UpdatedAt;",
+          chunks_embedded AS ChunksEmbedded, files_per_second AS FilesPerSecond,
+       chunks_per_second AS ChunksPerSecond, error, created_at AS CreatedAt, updated_at AS UpdatedAt;",
             new { RepoId = repoId, Url = url, Status = JobStatus.Queued.ToString() }, transaction: tx, cancellationToken: ct));
 
         await tx.CommitAsync(ct);
@@ -169,7 +179,8 @@ RETURNING id, repository_id AS RepositoryId, url, status, files_total AS FilesTo
         const string sql = @"
 SELECT id, repository_id AS RepositoryId, url, status, files_total AS FilesTotal,
        files_processed AS FilesProcessed, chunks_total AS ChunksTotal,
-       chunks_embedded AS ChunksEmbedded, error, created_at AS CreatedAt, updated_at AS UpdatedAt
+       chunks_embedded AS ChunksEmbedded, files_per_second AS FilesPerSecond,
+       chunks_per_second AS ChunksPerSecond, error, created_at AS CreatedAt, updated_at AS UpdatedAt
 FROM jobs ORDER BY id DESC LIMIT @Limit;";
         await using var conn = _factory.Create();
         var rows = await conn.QueryAsync<Job>(new CommandDefinition(sql, new { Limit = limit }, cancellationToken: ct));
@@ -189,7 +200,9 @@ UPDATE jobs SET status = @Status, error = @Error, updated_at = now() WHERE id = 
     {
         const string sql = @"
 UPDATE jobs SET status = @Status, files_total = @FilesTotal, files_processed = @FilesProcessed,
-    chunks_total = @ChunksTotal, chunks_embedded = @ChunksEmbedded, error = @Error, updated_at = now()
+    chunks_total = @ChunksTotal, chunks_embedded = @ChunksEmbedded,
+    files_per_second = @FilesPerSecond, chunks_per_second = @ChunksPerSecond,
+    error = @Error, updated_at = now()
 WHERE id = @Id;";
         await using var conn = _factory.Create();
         await conn.ExecuteAsync(new CommandDefinition(sql, new
@@ -200,6 +213,8 @@ WHERE id = @Id;";
             job.FilesProcessed,
             job.ChunksTotal,
             job.ChunksEmbedded,
+            job.FilesPerSecond,
+            job.ChunksPerSecond,
             job.Error
         }, cancellationToken: ct));
     }
@@ -230,55 +245,119 @@ WHERE status NOT IN (@Completed, @Failed, @Cancelled);";
     // partway, AbandonGenerationAsync deletes just the incomplete new generation, leaving the
     // still-live old one untouched.
 
-    public async Task<long> InsertDocumentAsync(Document doc, CancellationToken ct = default)
+    /// <summary>
+    /// Writes a group of documents and all their chunks in one transaction: documents as a single
+    /// batched round trip, chunks via COPY. Row-at-a-time inserts made this phase take longer than
+    /// cloning and parsing combined on large repositories.
+    /// </summary>
+    public async Task InsertDocumentsAsync(
+        IReadOnlyList<(Document Document, IReadOnlyList<Chunk> Chunks)> items, CancellationToken ct = default)
     {
-        const string sql = @"
+        if (items.Count == 0) return;
+
+        await using var conn = _factory.Create();
+        await conn.OpenAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        var documentIds = new long[items.Count];
+        await using (var batch = new NpgsqlBatch(conn, tx))
+        {
+            foreach (var (doc, _) in items)
+            {
+                batch.BatchCommands.Add(new NpgsqlBatchCommand(@"
 INSERT INTO documents (repository_id, path, title, content_hash, generation)
-VALUES (@RepositoryId, @Path, @Title, @ContentHash, @Generation)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (repository_id, generation, path)
 DO UPDATE SET title = EXCLUDED.title, content_hash = EXCLUDED.content_hash
-RETURNING id;";
-        await using var conn = _factory.Create();
-        return await conn.ExecuteScalarAsync<long>(new CommandDefinition(sql, new
+RETURNING id")
+                {
+                    Parameters =
+                    {
+                        new() { Value = doc.RepositoryId },
+                        new() { Value = doc.Path },
+                        new() { Value = (object?)doc.Title ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text },
+                        new() { Value = doc.ContentHash },
+                        new() { Value = doc.Generation }
+                    }
+                });
+            }
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+            for (var i = 0; i < documentIds.Length; i++)
+            {
+                await reader.ReadAsync(ct);
+                documentIds[i] = reader.GetInt64(0);
+                await reader.NextResultAsync(ct);
+            }
+        }
+
+        await using (var writer = await conn.BeginBinaryImportAsync(@"
+COPY chunks (document_id, repository_id, generation, ordinal, heading_path, content, token_estimate)
+FROM STDIN (FORMAT BINARY)", ct))
         {
-            doc.RepositoryId, doc.Path, doc.Title, doc.ContentHash, doc.Generation
-        }, cancellationToken: ct));
+            for (var i = 0; i < items.Count; i++)
+            {
+                foreach (var chunk in items[i].Chunks)
+                {
+                    await writer.StartRowAsync(ct);
+                    await writer.WriteAsync(documentIds[i], NpgsqlDbType.Bigint, ct);
+                    await writer.WriteAsync(chunk.RepositoryId, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(chunk.Generation, NpgsqlDbType.Bigint, ct);
+                    await writer.WriteAsync(chunk.Ordinal, NpgsqlDbType.Integer, ct);
+                    if (chunk.HeadingPath is null) await writer.WriteNullAsync(ct);
+                    else await writer.WriteAsync(chunk.HeadingPath, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(chunk.Content, NpgsqlDbType.Text, ct);
+                    await writer.WriteAsync(chunk.TokenEstimate, NpgsqlDbType.Integer, ct);
+                }
+            }
+            await writer.CompleteAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
     }
 
-    public async Task<long> InsertChunkAsync(Chunk chunk, CancellationToken ct = default)
+    /// <summary>
+    /// Ids of every chunk in a generation that still needs an embedding. Only ids, so the whole
+    /// work list fits in memory and can be split across workers up front.
+    /// </summary>
+    public async Task<IReadOnlyList<long>> GetChunkIdsMissingEmbeddingsAsync(
+        string repoId, long generation, CancellationToken ct = default)
     {
         const string sql = @"
-INSERT INTO chunks (document_id, repository_id, generation, ordinal, heading_path, content, token_estimate)
-VALUES (@DocumentId, @RepositoryId, @Generation, @Ordinal, @HeadingPath, @Content, @TokenEstimate)
-RETURNING id;";
+SELECT id FROM chunks
+WHERE repository_id = @RepoId AND generation = @Generation AND embedding IS NULL
+ORDER BY id;";
         await using var conn = _factory.Create();
-        return await conn.ExecuteScalarAsync<long>(new CommandDefinition(sql, new
-        {
-            chunk.DocumentId, chunk.RepositoryId, chunk.Generation, chunk.Ordinal,
-            chunk.HeadingPath, chunk.Content, chunk.TokenEstimate
-        }, cancellationToken: ct));
+        var rows = await conn.QueryAsync<long>(new CommandDefinition(
+            sql, new { RepoId = repoId, Generation = generation }, cancellationToken: ct));
+        return rows.AsList();
     }
 
-    public async Task<IReadOnlyList<Chunk>> GetChunksMissingEmbeddingsAsync(
-        string repoId, long generation, int limit, CancellationToken ct = default)
+    public async Task<IReadOnlyList<Chunk>> GetChunkContentsAsync(long[] ids, CancellationToken ct = default)
     {
-        const string sql = @"
-SELECT id, document_id AS DocumentId, repository_id AS RepositoryId, generation, ordinal,
-       heading_path AS HeadingPath, content, token_estimate AS TokenEstimate
-FROM chunks WHERE repository_id = @RepoId AND generation = @Generation AND embedding IS NULL
-ORDER BY id LIMIT @Limit;";
         await using var conn = _factory.Create();
         var rows = await conn.QueryAsync<Chunk>(new CommandDefinition(
-            sql, new { RepoId = repoId, Generation = generation, Limit = limit }, cancellationToken: ct));
-        return rows.ToList();
+            "SELECT id, content FROM chunks WHERE id = ANY(@Ids);", new { Ids = ids }, cancellationToken: ct));
+        return rows.AsList();
     }
 
-    public async Task SetChunkEmbeddingAsync(long chunkId, Pgvector.Vector embedding, CancellationToken ct = default)
+    /// <summary>Stores a batch of embeddings in one statement (one round trip, one commit).</summary>
+    public async Task SetChunkEmbeddingsAsync(
+        long[] chunkIds, Pgvector.Vector[] embeddings, CancellationToken ct = default)
     {
-        const string sql = "UPDATE chunks SET embedding = @Embedding WHERE id = @Id;";
         await using var conn = _factory.Create();
-        await conn.ExecuteAsync(new CommandDefinition(
-            sql, new { Id = chunkId, Embedding = embedding }, cancellationToken: ct));
+        await conn.OpenAsync(ct);
+        // Plain Npgsql rather than Dapper: Dapper has no mapping for an array of vectors.
+        await using var cmd = new NpgsqlCommand(@"
+UPDATE chunks c SET embedding = v.embedding
+FROM unnest($1, $2) AS v(id, embedding)
+WHERE c.id = v.id", conn)
+        {
+            // Every row is also an HNSW insert, which is slow once the index outgrows memory.
+            CommandTimeout = 300,
+            Parameters = { new() { Value = chunkIds }, new() { Value = embeddings } }
+        };
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
@@ -305,7 +384,8 @@ ORDER BY id LIMIT @Limit;";
             // documents cascade-delete their chunks.
             await conn.ExecuteAsync(new CommandDefinition(
                 "DELETE FROM documents WHERE repository_id = @Id AND generation = @OldGen;",
-                new { Id = repoId, OldGen = oldGeneration }, transaction: tx, cancellationToken: ct));
+                new { Id = repoId, OldGen = oldGeneration }, transaction: tx,
+                commandTimeout: BulkDeleteTimeoutSeconds, cancellationToken: ct));
         }
 
         await tx.CommitAsync(ct);
@@ -320,7 +400,22 @@ ORDER BY id LIMIT @Limit;";
         await using var conn = _factory.Create();
         await conn.ExecuteAsync(new CommandDefinition(
             "DELETE FROM documents WHERE repository_id = @Id AND generation = @Generation;",
-            new { Id = repoId, Generation = generation }, cancellationToken: ct));
+            new { Id = repoId, Generation = generation },
+            commandTimeout: BulkDeleteTimeoutSeconds, cancellationToken: ct));
+    }
+
+    /// <summary>
+    /// Deletes everything except the live generation. Run before a job starts, because a process
+    /// killed mid-job never gets to abandon its generation: a re-queued job reuses its id (and so
+    /// its generation) and would otherwise append a second copy of every chunk.
+    /// </summary>
+    public async Task PurgeInactiveGenerationsAsync(string repoId, CancellationToken ct = default)
+    {
+        await using var conn = _factory.Create();
+        await conn.ExecuteAsync(new CommandDefinition(@"
+DELETE FROM documents d USING repositories r
+WHERE r.id = @Id AND d.repository_id = r.id AND d.generation <> r.current_generation;",
+            new { Id = repoId }, commandTimeout: BulkDeleteTimeoutSeconds, cancellationToken: ct));
     }
 
     // ---- Search -----------------------------------------------------------
@@ -409,12 +504,15 @@ SELECT r.id AS Id, r.slug AS Slug, r.url AS Url,
        COALESCE(j.files_processed, 0) AS FilesProcessed,
        COALESCE(j.chunks_total, 0) AS ChunksTotal,
        COALESCE(j.chunks_embedded, 0) AS ChunksEmbedded,
+       j.files_per_second AS FilesPerSecond,
+       j.chunks_per_second AS ChunksPerSecond,
        j.error AS Error,
        COALESCE(j.updated_at, r.updated_at) AS UpdatedAt,
        r.last_indexed_at AS LastIndexedAt
 FROM repositories r
 LEFT JOIN LATERAL (
-    SELECT id, status, files_total, files_processed, chunks_total, chunks_embedded, error, updated_at
+    SELECT id, status, files_total, files_processed, chunks_total, chunks_embedded,
+           files_per_second, chunks_per_second, error, updated_at
     FROM jobs jj WHERE jj.repository_id = r.id ORDER BY jj.id DESC LIMIT 1
 ) j ON TRUE
 ORDER BY COALESCE(j.updated_at, r.updated_at) DESC, r.slug;";

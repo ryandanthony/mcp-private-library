@@ -76,6 +76,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Additive columns for databases created before throughput reporting existed.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS files_per_second DOUBLE PRECISION NULL;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS chunks_per_second DOUBLE PRECISION NULL;
 CREATE INDEX IF NOT EXISTS ix_jobs_status ON jobs (status);
 CREATE INDEX IF NOT EXISTS ix_jobs_repo ON jobs (repository_id);
 

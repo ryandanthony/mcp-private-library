@@ -93,6 +93,14 @@ public sealed class EmbeddingOptions
     [Range(1, 256)]
     public int BatchSize { get; set; } = 32;
 
+    /// <summary>
+    /// How many embedding batches a job processes at once. Each worker holds one in-flight request
+    /// and at most one database connection. Lower it if the provider rate-limits or the database
+    /// host is short on CPU; 1 means fully serial.
+    /// </summary>
+    [Range(1, 64)]
+    public int Concurrency { get; set; } = 8;
+
     public bool HasApiKey => !string.IsNullOrWhiteSpace(ApiKey);
 }
 

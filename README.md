@@ -196,7 +196,13 @@ same repo always maps to the same ID. Use `/api/repositories/search` (or the `se
 MCP tool) to discover a repo's ID, then pass it as `repositoryId` to narrow document search.
 
 Job status reflects the processing pipeline (for example: queued, cloning,
-parsing, chunking, embedding, done, or failed) along with per-file progress counts.
+parsing, chunking, embedding, done, or failed) along with file and chunk counts and
+throughput (`filesPerSecond`, `chunksPerSecond`). Rates are live while a phase runs and
+settle on that phase's average when it ends.
+
+Text that repeats verbatim within one repository (typical of versioned docs, where most
+pages are copied per release) is stored and embedded once, under the first path that
+contains it in sorted order. Chunk counts therefore reflect unique chunks.
 
 ## MCP endpoint
 
@@ -238,6 +244,7 @@ ASP.NET Core configuration providers.
 | `Embedding.Model`            | Embedding model identifier.                                                                     | `openai/text-embedding-3-small`                                                 |
 | `Embedding.Dimensions`       | Vector dimension for the chosen model (must match the pgvector column size).                    | `1536`                                                                            |
 | `Embedding.BatchSize`        | Number of chunks sent to the embeddings endpoint per request.                                   | `32`                                                                             |
+| `Embedding.Concurrency`      | Embedding batches processed at once per job (1 to 64). Lower it if the provider rate-limits or the database host is short on CPU. | `8`                                                                              |
 | `Chunking.MaxChars`          | Target maximum characters per chunk.                                                            | `2000`                                                                            |
 | `Chunking.Overlap`           | Character overlap between adjacent chunks split from the same section.                          | `200`                                                                            |
 

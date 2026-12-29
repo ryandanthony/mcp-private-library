@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using McpPrivateLibrary.Configuration;
 using Microsoft.Extensions.Options;
@@ -65,42 +66,67 @@ public sealed class OpenRouterEmbeddingService : IEmbeddingService
     {
         var request = new EmbeddingRequest(_options.Model, inputs);
 
-        // Simple retry with exponential backoff for 429 / 5xx.
-        const int maxAttempts = 4;
+        // Single inputs are interactive searches, so give up quickly. Ingestion batches run
+        // concurrently and can trip rate limits; ride those out rather than failing a long job.
+        var maxAttempts = inputs.Count == 1 ? 4 : 8;
         for (var attempt = 1; ; attempt++)
         {
+            string failure;
+            TimeSpan? retryAfter = null;
+            Exception? cause = null;
             try
             {
                 using var resp = await _http.PostAsJsonAsync("embeddings", request, ct);
-                if (!resp.IsSuccessStatusCode)
+                if (resp.IsSuccessStatusCode)
                 {
-                    var body = await resp.Content.ReadAsStringAsync(ct);
-                    var status = (int)resp.StatusCode;
-                    if (attempt < maxAttempts && (status == 429 || status >= 500))
-                    {
-                        var delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt - 1));
-                        _logger.LogWarning("Embeddings HTTP {Status}; retry {Attempt}/{Max} after {Delay}ms",
-                            status, attempt, maxAttempts, delay.TotalMilliseconds);
-                        await Task.Delay(delay, ct);
-                        continue;
-                    }
-                    throw new InvalidOperationException($"OpenRouter embeddings failed ({status}): {body}");
-                }
+                    var parsed = await resp.Content.ReadFromJsonAsync<EmbeddingResponse>(cancellationToken: ct);
+                    // Preserve input order using the index field.
+                    if (parsed?.Data?.Count == inputs.Count)
+                        return parsed.Data
+                            .OrderBy(d => d.Index)
+                            .Select(d => new Vector(NormalizeDimension(d.Embedding)))
+                            .ToList();
 
-                var parsed = await resp.Content.ReadFromJsonAsync<EmbeddingResponse>(cancellationToken: ct)
-                             ?? throw new InvalidOperationException("Empty embeddings response.");
-                // Preserve input order using the index field.
-                return parsed.Data
-                    .OrderBy(d => d.Index)
-                    .Select(d => new Vector(NormalizeDimension(d.Embedding)))
-                    .ToList();
+                    // OpenRouter can report an upstream provider error in the body of a 200.
+                    failure = $"expected {inputs.Count} embeddings, got {parsed?.Data?.Count ?? 0}";
+                }
+                else
+                {
+                    var status = (int)resp.StatusCode;
+                    failure = $"{status}: {await resp.Content.ReadAsStringAsync(ct)}";
+                    if (status != 429 && status < 500)
+                        throw new InvalidOperationException($"OpenRouter embeddings failed ({failure})");
+                    retryAfter = resp.Headers.RetryAfter?.Delta;
+                }
             }
-            catch (HttpRequestException) when (attempt < maxAttempts)
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                ex is HttpRequestException or IOException or OperationCanceledException or JsonException)
             {
-                var delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt - 1));
-                await Task.Delay(delay, ct);
+                // Connection failure, truncated body, or the HttpClient timeout.
+                failure = ex.Message;
+                cause = ex;
             }
+
+            if (attempt >= maxAttempts)
+                throw new InvalidOperationException($"OpenRouter embeddings failed after {attempt} attempts ({failure})", cause);
+
+            var delay = RetryDelay(attempt, retryAfter);
+            _logger.LogWarning("Embeddings request failed ({Failure}); retry {Attempt}/{Max} after {Delay}ms",
+                failure, attempt, maxAttempts, (int)delay.TotalMilliseconds);
+            await Task.Delay(delay, ct);
         }
+    }
+
+    /// <summary>
+    /// Exponential backoff capped at 30s, or the server's Retry-After (capped at 60s) when given.
+    /// Jittered so concurrent workers that were throttled together don't all retry together.
+    /// </summary>
+    private static TimeSpan RetryDelay(int attempt, TimeSpan? retryAfter)
+    {
+        var baseMs = retryAfter is { } wait
+            ? Math.Min(60_000, wait.TotalMilliseconds)
+            : Math.Min(30_000, 500 * Math.Pow(2, attempt - 1));
+        return TimeSpan.FromMilliseconds(baseMs * (1 + Random.Shared.NextDouble() / 2));
     }
 
     private float[] NormalizeDimension(float[] embedding)
@@ -119,7 +145,7 @@ public sealed class OpenRouterEmbeddingService : IEmbeddingService
         [property: JsonPropertyName("input")] IReadOnlyList<string> Input);
 
     private sealed record EmbeddingResponse(
-        [property: JsonPropertyName("data")] List<EmbeddingDatum> Data);
+        [property: JsonPropertyName("data")] List<EmbeddingDatum>? Data);
 
     private sealed record EmbeddingDatum(
         [property: JsonPropertyName("index")] int Index,
