@@ -317,7 +317,7 @@
         docs +
         " docs" +
         rateText(repo.filesPerSecond, true) +
-        " \u00b7 " +
+        '</span><span class="repo-counts mono">' +
         chunks +
         " chunks" +
         rateText(repo.chunksPerSecond, true) +
@@ -357,7 +357,7 @@
       "/" +
       filesTotal +
       rateText(repo.filesPerSecond, embedding) +
-      " \u00b7 chunks " +
+      '</span><span class="repo-counts mono">chunks ' +
       num(repo.chunksEmbedded) +
       "/" +
       chunksTotal +

@@ -183,7 +183,6 @@
   font-family: var(--_mono);
   font-size: 0.82rem;
   color: var(--_muted);
-  white-space: nowrap;
 }
 .repos-screen .repo-counts.muted { font-style: italic; }
 
